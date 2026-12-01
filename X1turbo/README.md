@@ -7,7 +7,7 @@
 <a id="english"></a>
 # English
 
-An emulator for the Sharp X1turbo with a high-resolution (24 kHz) monitor, using ESP32 and the **FabGL** library (Work in Progress). It supports VGA output, PS/2 keyboard and mouse, D88 / raw disk images, the FM sound board (YM2151) and a serial-connected external joystick.
+An emulator for the Sharp X1turbo with a high-resolution (24 kHz) monitor, using ESP32 and the **FabGL** library. It supports VGA output, PS/2 keyboard and mouse, D88 / raw disk images, the FM sound board (YM2151) and a serial-connected external joystick.
 
 This is a separate sketch from the original X1 version (`X1` folder). The X1 version is the 15 kHz (640x200) machine for original X1 software; this version is fixed to the 24 kHz (640x400) display.
 
@@ -17,14 +17,13 @@ This is a separate sketch from the original X1 version (`X1` folder). The X1 ver
 - **Frame rate**: 55.5 Hz, the same as an X1turbo at 24 kHz. Each frame starts with a VGA frame, so the picture does not tear. Lines per frame and CPU cycles per line follow the CRTC settings as on the real machine (they decide when PCG is written during the blanking period). Original X1 software that sets the CRTC for 15 kHz runs about 10 % slower; use the X1 version for it. When a frame takes too long, the next frame is not drawn (the emulation keeps its speed).
 - **Emulated**: Z80 (4 MHz), 32 KB IPL ROM, sub-CPU (keyboard, game keys, RTC, interrupt vector), i8255 PPI, Z80 CTC, HD46505 CRTC with text / PCG (PCG access synchronised to the CRTC beam), 640x200 / 320x200 / 400-line 8-colour graphics with palette, priority and simultaneous plane write, AY-3-8910 PSG (2 MHz), MB8877 FDC with D88 images (multi-image files supported) and raw .2D / .FD images, joystick ports.
 - **Turbo features** (behaviour taken from Common Source Project and MAME): screen mode register 1FD0h (high-speed PCG, two graphic pages for display / CPU access, 400-line graphics, ANK 8x16 font), black clip / text key 1FE0h, kanji VRAM (3800h) and kanji display (JIS level 1 / 2, 16-line user-defined characters), kanji ROM read ports (0E80h–0E82h), Z80 DMA (1F80h, used with the FDC), bank memory 0B00h (32 KB x 16), Z80 CTC 1FA0h, Z80 SIO 1F90h, turbo keyboard (changes of CTRL / SHIFT / KANA / CAPS / GRAPH are also sent), DIP switch 1FF0h (fixed: high-resolution monitor, 5-inch 2D drive).
-- **Option boards**: FM sound board CZ-8BS1 (YM2151 4 MHz at 0700h, its own CTC at 0704h; CSM speech supported), mouse board CZ-8BM2 (Z80 SIO at 1F98h, PS/2 mouse; not yet tested with software).
+- **Option boards**: FM sound board CZ-8BS1 (YM2151 4 MHz at 0700h, its own CTC at 0704h; CSM speech supported), mouse board CZ-8BM2 (Z80 SIO at 1F98h, PS/2 mouse).
 - **Not emulated**: X1turboZ features (4096 colours etc.), VRAM wait states, kanji underline, 2HD disks, cassette tape, RS-232C, printer, YM2151 stereo.
 - **Audio**: 24000 Hz (`SOUND_RATE` near the top of `X1turbo.ino`; 16384 = the FabGL default used before). PSG and FM are mixed into the 8-bit DAC with the same balance as Common Source Project (PSG channel = 2/3 of an FM channel).
 
-> ⚠️ **Notice Regarding Development & Licenses**
+> ⚠️ **Notice Regarding Development**
 >
 > Most of the main source code is built and modified based on AI-generated code. Therefore, the developer does not completely grasp all internal logic and cannot answer detailed questions regarding source code specifications. Thank you for your understanding.
-> Please refer to the header comments at the beginning of the source code for license details and agree to them before use.
 
 ---
 
@@ -121,7 +120,7 @@ Same converter and protocol as the MSX / MarkIII / PC-8801 emulators: serial `IO
 
 ## 🖱️ Mouse
 
-A PS/2 mouse on the mouse port of the board is connected to the emulated Z80 SIO (1F90h for the X1turbo, 1F98h for the mouse board CZ-8BM2). When software raises RTS of SIO channel B, three bytes (buttons, X movement, Y movement) are received. Not yet tested with real software.
+A PS/2 mouse on the mouse port of the board is connected to the emulated Z80 SIO (1F90h for the X1turbo, 1F98h for the mouse board CZ-8BM2). When software raises RTS of SIO channel B, three bytes (buttons, X movement, Y movement) are received.
 
 ---
 
@@ -143,7 +142,7 @@ IN NO EVENT SHALL FABRIZIO DI VITTORIO OR THE DEVELOPER BE LIABLE FOR ANY DIRECT
 <a id="日本語"></a>
 # 日本語
 
-ESP32 と **FabGL** ライブラリを使った、高解像度（24kHz）モニタをつないだ シャープ X1turbo のエミュレータです（開発中）。VGA 出力、PS/2 キーボード・マウス、D88 / ベタのディスクイメージ、FM 音源ボード（YM2151）、シリアル接続の外部ジョイスティックに対応しています。
+ESP32 と **FabGL** ライブラリを使った、高解像度（24kHz）モニタをつないだ シャープ X1turbo のエミュレータです。VGA 出力、PS/2 キーボード・マウス、D88 / ベタのディスクイメージ、FM 音源ボード（YM2151）、シリアル接続の外部ジョイスティックに対応しています。
 
 無印 X1 版（`X1` フォルダ）とは別のスケッチです。X1 版は無印用のソフトのための 15kHz（640×200）の機種、この版は 24kHz（640×400）の画面に固定した機種です。
 
@@ -153,14 +152,13 @@ ESP32 と **FabGL** ライブラリを使った、高解像度（24kHz）モニ�
 - **フレームレート**: 55.5Hz（24kHz の X1turbo と同じ）。フレームの始まりを VGA の画面に合わせるので、絵が裂けません。1 フレームのライン数と 1 ラインの CPU のサイクル数は実機と同じく CRTC の設定で決まります（帰線期間に PCG を書くタイミングがこれで決まるため）。CRTC を 15kHz に設定する無印用のソフトは約 1 割遅くなるので、X1 版を使ってください。1 フレームの処理が間に合わないときは、次のフレームの描画を省きます（エミュレーションの速さは保ちます）。
 - **再現しているもの**: Z80（4MHz）、32KB の IPL ROM、サブ CPU（キーボード・ゲームキー・時計・割込みベクタ）、i8255 PPI、Z80 CTC、HD46505 CRTC とテキスト・PCG（PCG の読み書きは CRTC のビームの位置に合わせる）、640×200 / 320×200 / 400 ライン の 8 色グラフィック（パレット・優先度・同時書き込み）、AY-3-8910 PSG（2MHz）、MB8877 FDC と D88 イメージ（1 ファイルに複数枚入った D88 も可）・ベタの .2D / .FD イメージ、ジョイスティック端子。
 - **turbo の機能**（Common Source Project と MAME の動作に合わせています）: 画面モード 1FD0h（高速 PCG、表示用 / CPU 用のグラフィック 2 ページ、400 ラインのグラフィック、ANK 8×16 フォント）、ブラッククリップ・テキストキー 1FE0h、漢字 VRAM（3800h）と漢字表示（JIS 第 1・第 2 水準、16 ラインの外字）、漢字 ROM の読み出し（0E80h〜0E82h）、Z80 DMA（1F80h。FDC と組み合わせて使う）、バンクメモリ 0B00h（32KB × 16）、Z80 CTC 1FA0h、Z80 SIO 1F90h、turbo のキーボード（CTRL・SHIFT・カナ・CAPS・GRAPH が変わったときも送る）、DIP スイッチ 1FF0h（高解像度モニタ・5 インチ 2D ドライブに固定）。
-- **拡張ボード**: FM 音源ボード CZ-8BS1（YM2151 4MHz、0700h。専用の CTC は 0704h。CSM の音声にも対応）、マウスボード CZ-8BM2（Z80 SIO 1F98h、PS/2 マウス。ソフトでの確認はまだ）。
+- **拡張ボード**: FM 音源ボード CZ-8BS1（YM2151 4MHz、0700h。専用の CTC は 0704h。CSM の音声にも対応）、マウスボード CZ-8BM2（Z80 SIO 1F98h、PS/2 マウス）。
 - **再現していないもの**: X1turboZ の機能（4096 色など）、VRAM アクセスのウエイト、漢字の下線、2HD のディスク、カセットテープ、RS-232C、プリンタ、YM2151 のステレオ。
 - **サウンド**: 24000Hz（`X1turbo.ino` の先頭近くの `SOUND_RATE`。16384 にすると以前の FabGL の標準と同じ）。PSG と FM を混ぜて 8bit DAC に出力します。音量の比は Common Source Project と同じです（PSG 1ch = FM 1ch の 2/3）。
 
-> ⚠️ **開発・ライセンスに関するご注意**
+> ⚠️ **開発に関するご注意**
 >
 > メインソースコードの大部分は AI 生成コードをベースに構築・改変しているため、開発者もすべてのロジックを完全に把握しているわけではありません。そのため、ソースコードの詳細な仕様や内部ロジックに関する質問にはお答えできかねます。あらかじめご了承ください。
-> ライセンスの詳細な条件はソースコード冒頭のヘッダコメントを参照し、同意の上でご利用ください。
 
 ---
 
@@ -257,7 +255,7 @@ MSX・マーク III・PC-8801 版と同じ変換器・同じ通信仕様です�
 
 ## 🖱️ マウス
 
-ボードのマウス端子につないだ PS/2 マウスを、Z80 SIO（X1turbo 本体の 1F90h と、マウスボード CZ-8BM2 の 1F98h）につなぎます。ソフトが SIO のチャンネル B の RTS を立てると、3 バイト（ボタン・X の移動量・Y の移動量）が届きます。実際のソフトでの確認はまだです。
+ボードのマウス端子につないだ PS/2 マウスを、Z80 SIO（X1turbo 本体の 1F90h と、マウスボード CZ-8BM2 の 1F98h）につなぎます。ソフトが SIO のチャンネル B の RTS を立てると、3 バイト（ボタン・X の移動量・Y の移動量）が届きます。
 
 ---
 

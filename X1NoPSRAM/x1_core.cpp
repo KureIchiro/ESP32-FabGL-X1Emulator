@@ -1,7 +1,10 @@
 // ============================================================================
 //  X1 machine core: メモリマップ / I/Oディスパッチ / CRTC / パレット / PCG
 //  カセットテープには対応しない（ユーザー指示によりスコープ外）。
-//  無印X1用。メモリを使う turbo 専用のバンクRAM、漢字ROM/VRAM、追加GVRAMページは実装しない。
+//  無印X1用。メモリを使う turbo 専用のバンクRAM、漢字VRAM、追加GVRAMページは実装しない。
+//  2026-12-03 漢字ROM(0E80h〜0E82h)を X1turbo 版と同じに受ける。中身はフラッシュ(x1_kanji_rom.h。東雲フォント
+//  16 ドットから作った非漢字と JIS 第一水準。ポートの番地で届くのはそこまで。メモリは使わない)
+//  2026-12-03 起動時の PPI C ポート bit5 を「L」とみなす(CSP と同じ。互換 IPL が FD から起動しなかった)
 //  2026-12-01 turbo 用のソフトが turbo かどうかを調べる I/O のうち、メモリを使わないものは X1 版と同じに受ける:
 //  1FD0h(高速 PCG だけ)、1FE0h(ブラッククリップ・テキストキー)、Z80 DMA 1F80h、SIO 1F90h、CTC 1FA0h
 // ============================================================================
@@ -107,6 +110,60 @@ void x1SetPortCBits(uint8_t bit5, uint8_t bit6) {
     hres_mode = (bit6 == 0);
 }
 
+#include "x1_kanji_rom.h"
+static uint16_t kaddr;
+static uint32_t kanjiOfs;
+static int kofs, kflag;
+
+static uint16_t jis2sjis(uint16_t jis) {
+    if (!jis) return 0;
+    int c1 = jis >> 8, c2 = jis & 0xFF;
+    if (c1 & 1) { c2 += 0x1F; if (c2 >= 0x7F) c2++; }
+    else c2 += 0x7E;
+    c1 = (c1 - 0x21) / 2 + 0x81;
+    if (c1 >= 0xA0) c1 += 0x40;
+    return (uint16_t)((c1 << 8) | c2);
+}
+static uint32_t jis2knj(uint16_t jis) {
+    uint32_t sjis = jis2sjis(jis), o;
+    if (sjis >= 0x8140 && sjis < 0x84C0) o = (sjis - 0x8140) * 32;
+    else if (sjis >= 0x8890 && sjis < 0xA000) o = 0x07000 + (sjis - 0x8890) * 32;
+    else return X1_KANJI_ROM_SIZE;
+    return o + 32 <= X1_KANJI_ROM_SIZE ? o : X1_KANJI_ROM_SIZE;
+}
+static uint16_t jis2adr_x1(uint16_t jis) {
+    int jh = jis >> 8, jl = jis & 0xFF;
+    int adr = jh > 0x28 ? 0x4000 + (jh - 0x30) * 0x600 : 0x0100 + (jh - 0x21) * 0x600;
+    if (jl >= 0x20) adr += (jl - 0x20) * 0x10;
+    return (uint16_t)adr;
+}
+static uint32_t adr2knj_x1(int adr) {
+    int jh = adr < 0x4000 ? 0x21 + (adr - 0x100) / 0x600 : 0x30 + (adr - 0x4000) / 0x600;
+    if (jh > 0x28) adr -= 0x4000 + (jh - 0x30) * 0x600;
+    else adr -= 0x100 + (jh - 0x21) * 0x600;
+    int jl = 0x20;
+    if (adr) jl += adr / 0x10;
+    return jis2knj((uint16_t)((jh << 8) | jl));
+}
+static uint8_t kanjiRead(uint16_t port) {
+    if (port == 0x0E80 || port == 0x0E81) {
+        if (!(kaddr & 0xFF00)) return port == 0x0E80 ? (uint8_t)(jis2adr_x1((uint16_t)(kaddr << 8)) >> 8) : 0;
+        const uint8_t v = kanjiOfs < X1_KANJI_ROM_SIZE ? x1_kanji_rom[kanjiOfs + kofs + (port == 0x0E81 ? 16 : 0)] : 0;
+        kflag |= port == 0x0E80 ? 1 : 2;
+        if (kflag == 3) { kofs = (kofs + 1) & 15; kflag = 0; }
+        return v;
+    }
+    return 0xFF;
+}
+static void kanjiWrite(uint16_t port, uint8_t val) {
+    switch (port) {
+        case 0x0E80: kaddr = (kaddr & 0xFF00) | val; break;
+        case 0x0E81: kaddr = (kaddr & 0x00FF) | (val << 8); break;
+        case 0x0E82: kanjiOfs = adr2knj_x1(kaddr & 0xFFF0); break;
+        default: break;
+    }
+}
+
 void x1Init(const X1Memory &mem) {
     M = mem;
     x1Reset();
@@ -133,7 +190,8 @@ void x1Reset() {
     priority_reg = 0;
     x1VideoUpdatePriority();
     gvram_ext_mode = false;
-    prev_portc_bit5 = true;
+    kaddr = 0; kanjiOfs = 0; kofs = 0; kflag = 0;
+    prev_portc_bit5 = false;
     hres_mode = false;
 
     memset(M.tvram, 0, 0x800);
@@ -271,6 +329,8 @@ static uint8_t __attribute__((noinline)) x1ReadIOOther(uint16_t port) {
 #endif
             if (port >= 0x0702 && port <= 0x0707) return x1CtcRead(port);
             return 0xFF;
+        case 0x0E00:
+            return kanjiRead(port);
         case 0x0F00:
             if (port >= 0x0FF8 && port <= 0x0FFF) return x1FdcReadIO(port);
             return 0xFF;
@@ -327,6 +387,8 @@ static void __attribute__((noinline)) x1WriteIOOther(uint16_t port, uint8_t val)
 #endif
             if (port >= 0x0702 && port <= 0x0707) x1CtcWrite(port, val);
             return;
+        case 0x0E00:
+            kanjiWrite(port, val); return;
         case 0x0F00:
             if (port >= 0x0FF8 && port <= 0x0FFF) x1FdcWriteIO(port, val);
             return;

@@ -226,7 +226,7 @@ void x1Reset() {
     priority_reg = 0;
     x1VideoUpdatePriority();
     gvram_ext_mode = false;
-    prev_portc_bit5 = true;
+    prev_portc_bit5 = false;
     hres_mode = false;
 
     memset(M.tvram, 0, 0x800);

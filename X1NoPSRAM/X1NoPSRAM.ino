@@ -6,7 +6,7 @@
  *  - グラフィック/オーディオエンジン: Fabrizio Di Vittorio氏による FabGL
  *  - Z80 CPUコア: このシリーズのために書いた z80core(MIT ライセンス。待ちループの早送りは x1_spin.c)
  *  - 漢字 ROM(0E80h〜0E82h。2026-12-03)の字形: 古川泰之氏の東雲フォント 16 ドット・ゴシック(パブリックドメイン)。
- *    X1turbo の漢字 ROM の並びに直してフラッシュに置く(x1_kanji_rom.h)
+ *    X1turbo の漢字 ROM の並びに直してフラッシュに置く(x1_kanji_rom.h)。2026-12-04 漢字 VRAM(3800h)の漢字もこの字で描く
  *
  * 【必要なファイル（SDカード）】
  *  /X1/IPL.ROM     : IPL ROM (4KB)
@@ -520,6 +520,7 @@ static uint32_t *x1_ipl_rom;
 static uint32_t *x1_cgrom;
 static uint8_t *x1_tvram;
 static uint8_t *x1_avram;
+static uint32_t *x1_kvram;
 static uint32_t *x1_pcg[3];
 static uint32_t *x1_fdc_track_buf;
 static uint8_t *x1_gvram[GVRAM_PLANES];
@@ -1543,8 +1544,12 @@ void setup() {
     }
     for (int i = 0; i < X1_RAM_IRAM_SHADOW_SZ / sizeof(uint32_t); i++) x1_ram_iram_shadow[i] = 0;
   }
-  Serial.printf("RAM 0000h-0FFFh: %s | internal RAM free: %u (largest %u)\n",
-                lowRamFast ? "internal RAM" : "IRAM (32-bit)",
+  const char *kvramWhere = "internal RAM";
+  x1_kvram = (uint32_t*)heap_caps_malloc(0x800, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+  if (!x1_kvram) { x1_kvram = (uint32_t*)heap_caps_malloc(0x800, iramCaps); kvramWhere = "IRAM"; }
+  if (!x1_kvram) kvramWhere = "none";
+  Serial.printf("RAM 0000h-0FFFh: %s | kanji VRAM: %s | internal RAM free: %u (largest %u)\n",
+                lowRamFast ? "internal RAM" : "IRAM (32-bit)", kvramWhere,
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
   for (int i = 0; i < X1_RAM_BLOCKS; i++) if (x1_ram_block[i]) memset(x1_ram_block[i], 0, X1_RAM_BLOCK_SZ);
@@ -1617,6 +1622,7 @@ void setup() {
   mem.cgrom = x1_cgrom;
   mem.tvram = x1_tvram;
   mem.avram = x1_avram;
+  mem.kvram = x1_kvram;
   mem.pcg[0] = x1_pcg[0]; mem.pcg[1] = x1_pcg[1]; mem.pcg[2] = x1_pcg[2];
   for (int i = 0; i < GVRAM_PLANES; i++) mem.gvram[i] = x1_gvram[i];
   mem.framebuf = nullptr;

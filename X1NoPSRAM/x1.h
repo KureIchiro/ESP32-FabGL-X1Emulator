@@ -32,6 +32,7 @@ struct X1Memory {
     const uint32_t *cgrom;
     uint8_t *tvram;
     uint8_t *avram;
+    uint32_t *kvram;
     uint32_t *pcg[3];
     uint8_t *gvram[GVRAM_PLANES];
     uint8_t *framebuf;
@@ -56,6 +57,7 @@ extern uint8_t *x1_wr_map[X1_RAM_BLOCKS];
 void x1Init(const X1Memory &mem);
 void x1Reset();
 extern X1Memory M;
+uint8_t x1KanjiVramByte(uint8_t knj, uint8_t code, int line);
 
 extern "C" {
     uint8_t x1ReadByte(uint16_t addr);

@@ -1,7 +1,9 @@
 // ============================================================================
 //  X1 machine core: メモリマップ / I/Oディスパッチ / CRTC / パレット / PCG
 //  カセットテープには対応しない（ユーザー指示によりスコープ外）。
-//  無印X1用。メモリを使う turbo 専用のバンクRAM、漢字VRAM、追加GVRAMページは実装しない。
+//  無印X1用。メモリを使う turbo 専用のバンクRAM、追加GVRAMページは実装しない。
+//  2026-12-04 漢字 VRAM(3800h〜3FFFh、2KB)を X1 版と同じに受ける(テキスト画面の漢字。字はフラッシュの漢字 ROM)。
+//  内部 RAM が取れなかったときは前のとおり無し
 //  2026-12-03 漢字ROM(0E80h〜0E82h)を X1turbo 版と同じに受ける。中身はフラッシュ(x1_kanji_rom.h。東雲フォント
 //  16 ドットから作った非漢字と JIS 第一水準。ポートの番地で届くのはそこまで。メモリは使わない)
 //  2026-12-03 起動時の PPI C ポート bit5 を「L」とみなす(CSP と同じ。互換 IPL が FD から起動しなかった)
@@ -145,6 +147,29 @@ static uint32_t adr2knj_x1(int adr) {
     if (adr) jl += adr / 0x10;
     return jis2knj((uint16_t)((jh << 8) | jl));
 }
+static uint32_t adr2KnjX1t(uint16_t adr) {
+    int rh = (adr >> 8) & 0x1F, rl = adr & 0xFF;
+    if (rl == 0 && rh == 0) return X1_KANJI_ROM_SIZE;
+    int j2 = rl & 0x1F, j1 = (rl / 0x20) & 7;
+    if (rh < 4 || rh > 0x1C) {
+        j1 |= rh < 4 ? 0x20 : 0x70;
+        switch (rh & 3) {
+            case 0: j2 |= 0x20; break;
+            case 1: j2 |= 0x60; break;
+            case 2: j2 |= 0x40; break;
+            default: j1 = j2 = 0; break;
+        }
+    } else {
+        j1 |= (((rh >> 1) + 7) / 3) * 0x10;
+        j1 |= (rh & 1) * 8;
+        j2 |= ((((rh >> 1) + 1) % 3) + 1) * 0x20;
+    }
+    return jis2knj((uint16_t)((j1 << 8) | j2));
+}
+uint8_t x1KanjiVramByte(uint8_t knj, uint8_t code, int line) {
+    const uint32_t o = adr2KnjX1t((uint16_t)((knj << 8) | code));
+    return o < X1_KANJI_ROM_SIZE ? x1_kanji_rom[o + ((knj & 0x40) ? 16 : 0) + (line & 15)] : 0;
+}
 static uint8_t kanjiRead(uint16_t port) {
     if (port == 0x0E80 || port == 0x0E81) {
         if (!(kaddr & 0xFF00)) return port == 0x0E80 ? (uint8_t)(jis2adr_x1((uint16_t)(kaddr << 8)) >> 8) : 0;
@@ -190,6 +215,7 @@ void x1Reset() {
     priority_reg = 0;
     x1VideoUpdatePriority();
     gvram_ext_mode = false;
+    if (M.kvram) for (int i = 0; i < 0x800 / 4; i++) M.kvram[i] = 0;
     kaddr = 0; kanjiOfs = 0; kofs = 0; kflag = 0;
     prev_portc_bit5 = false;
     hres_mode = false;
@@ -247,15 +273,20 @@ static uint16_t fastAddr(bool pcg) {
         if (((M.avram[cand[i]] & 0x20) != 0) == pcg) return cand[i];
     return 0x3FF;
 }
+static inline uint8_t kvramRead(uint16_t v) { return M.kvram ? x1PackedReadByte(M.kvram, v & 0x7FF) : 0; }
 static inline int fastPcgOfs(uint16_t off) {
     uint16_t v = fastAddr(true);
-    return (M.tvram[v] * 8 + ((off >> 1) & 7)) & 0x7FF;
+    int code = M.tvram[v];
+    if (kvramRead(v) & 0x90) code = (code & 0xFE) + (off & 1);
+    return (code * 8 + ((off >> 1) & 7)) & 0x7FF;
 }
 static uint8_t pcgRead(uint16_t off) {
     int plane = (off >> 8) & 0x03;
     if (x1_mode1 & 0x20) {
         if (plane) return x1PackedReadByte(M.pcg[plane - 1], fastPcgOfs(off));
         uint16_t v = fastAddr(false);
+        const uint8_t knj = kvramRead(v);
+        if (knj & 0x80) return x1KanjiVramByte(knj, M.tvram[v], off & 15);
         return x1CgromRead((M.tvram[v] << 3) | ((off >> 1) & 7));
     }
     int ysize = crtc_regs[9] + 1 > 8 ? 8 : crtc_regs[9] + 1;
@@ -353,6 +384,9 @@ static uint8_t __attribute__((noinline)) x1ReadIOOther(uint16_t port) {
             if (port >= 0x1FA0 && port <= 0x1FAB) return x1CtcRead(port);
             if (port == 0x1FF0) return 0x01;
             return 0xFF;
+        case 0x3800: case 0x3900: case 0x3A00: case 0x3B00:
+        case 0x3C00: case 0x3D00: case 0x3E00: case 0x3F00:
+            return M.kvram ? x1PackedReadByte(M.kvram, port & 0x7FF) : 0xFF;
         default:
             return 0xFF;
     }
@@ -436,6 +470,10 @@ static void __attribute__((noinline)) x1WriteIOOther(uint16_t port, uint8_t val)
                 }
                 return;
             }
+            return;
+        case 0x3800: case 0x3900: case 0x3A00: case 0x3B00:
+        case 0x3C00: case 0x3D00: case 0x3E00: case 0x3F00:
+            if (M.kvram) { x1PackedWriteByte(M.kvram, port & 0x7FF, val); x1MarkTx(port); }
             return;
         default:
             return;

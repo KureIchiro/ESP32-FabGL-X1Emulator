@@ -163,6 +163,7 @@ static void rebuildPalTables() {
 
 struct TextLine {
     const uint8_t *tv, *av;
+    const uint32_t *kv;
     const uint32_t *pcgB, *pcgR, *pcgG;
     int rowBase, stride, row, ty, xChars;
     bool rowDblH, blankLine, blinkPhase;
@@ -176,7 +177,7 @@ static inline uint32_t dotColor(uint32_t ti, int k) {
 
 static int IRAM_ATTR X1_NOINLINE textCellSlow(TextLine &L, int cx, uint8_t *txo, uint32_t *txi) {
     const uint16_t ofs = (L.rowBase + cx) & 0x7FF;
-    const uint8_t code = L.tv[ofs], attr = L.av[ofs];
+    const uint8_t code = L.tv[ofs], attr = L.av[ofs], knj = L.kv ? x1PackedReadByte(L.kv, ofs) : 0;
     L.attrOr |= attr;
     const bool blink = (attr & 0x10) && L.blinkPhase;
     const bool rev8  = (attr & 0x08) != 0;
@@ -195,7 +196,8 @@ static int IRAM_ATTR X1_NOINLINE textCellSlow(TextLine &L, int cx, uint8_t *txo,
     uint8_t op;
     uint32_t ti;
     if (isPcg) {
-        const int pl = line;
+        int pl = line;
+        if (knj & 0x90) pl = ((code & 0xFE) * 8 + (yi & 7)) & 0x7FF;
         uint8_t pb = (color & 1) && !L.blankLine ? x1PackedReadByte(L.pcgB, pl) : 0;
         uint8_t pr = (color & 2) && !L.blankLine ? x1PackedReadByte(L.pcgR, pl) : 0;
         uint8_t pg = (color & 4) && !L.blankLine ? x1PackedReadByte(L.pcgG, pl) : 0;
@@ -209,7 +211,11 @@ static int IRAM_ATTR X1_NOINLINE textCellSlow(TextLine &L, int cx, uint8_t *txo,
         }
         ti = SP[pb] | (SP[pr] << 1) | (SP[pg] << 2);
     } else {
-        uint8_t pat = (L.blankLine || (color == 0 && !rev8)) ? 0 : x1CgromRead(line);
+        uint8_t pat;
+        if (knj & 0x80)
+            pat = (color == 0 && !rev8) ? 0 : x1KanjiVramByte(knj, code, (yi << 1) & 15);
+        else
+            pat = (L.blankLine || (color == 0 && !rev8)) ? 0 : x1CgromRead(line);
         op = (rev8 != blink) ? (uint8_t)~pat : pat;
         if (textKey && color == (textKey & 7)) color = 0;
         ti = (uint32_t)color * 0x09090909u;
@@ -319,7 +325,7 @@ static uint32_t slowTi[80];
 static uint32_t lineBuf[X1_SCREEN_W / 4];
 static uint8_t renderLine[X1_SCREEN_W];
 
-static void buildRowList(const uint8_t *tv, const uint8_t *av,
+static void buildRowList(const uint8_t *tv, const uint8_t *av, const uint32_t *kv,
                          int start0, int x_chars, uint32_t key) {
     RowList &R = rowList;
     R.valid = true; R.key = key;
@@ -327,8 +333,8 @@ static void buildRowList(const uint8_t *tv, const uint8_t *av,
     R.pcgUsed = 0; R.slowAttrOr = 0;
     int cx = 0, ofs = start0;
     while (cx < x_chars) {
-        const uint8_t attr = av[ofs], code = tv[ofs];
-        if (attr < 8) {
+        const uint8_t attr = av[ofs], code = tv[ofs], knj = kv ? x1PackedReadByte(kv, ofs) : 0;
+        if (attr < 8 && !(knj & 0x80)) {
             uint8_t glyphBits = 0;
             if (attr) {
                 for (int y = 0; y < X1_CHAR_H; y++)
@@ -339,7 +345,7 @@ static void buildRowList(const uint8_t *tv, const uint8_t *av,
             }
             cx++;
             ofs = (ofs + 1) & 0x7FF;
-        } else if ((unsigned)(attr - 0x20) < 8) {
+        } else if ((unsigned)(attr - 0x20) < 8 && !(knj & 0x90)) {
             R.pcgUsed = 1;
             if (attr & 7) { R.pcgCx[R.nPcg] = (uint8_t)cx; R.pcgCode[R.nPcg] = code; R.pcgCol[R.nPcg] = attr & 7; R.nPcg++; }
             cx++;
@@ -411,7 +417,7 @@ void IRAM_ATTR x1RenderLine(int y) {
     const uint32_t *pcgB = M.pcg[0], *pcgR = M.pcg[1], *pcgG = M.pcg[2];
 
     const uint32_t rowKey = txSum ^ (uint32_t)(start0 | (x_chars << 12)) * 0x85EBCA6Bu ^ videoGen * 0x9E3779B1u;
-    if (!rowList.valid || rowList.key != rowKey) buildRowList(tv, av, start0, x_chars, rowKey);
+    if (!rowList.valid || rowList.key != rowKey) buildRowList(tv, av, M.kvram, start0, x_chars, rowKey);
     const RowList &R = rowList;
     newFl |= R.pcgUsed | ((R.slowAttrOr >> 5) & 1) | ((R.slowAttrOr >> 3) & 2);
     int nv = 0;
@@ -449,7 +455,7 @@ void IRAM_ATTR x1RenderLine(int y) {
     }
     if (R.nSlow) {
         TextLine L;
-        L.tv = tv; L.av = av; L.pcgB = pcgB; L.pcgR = pcgR; L.pcgG = pcgG;
+        L.tv = tv; L.av = av; L.kv = M.kvram; L.pcgB = pcgB; L.pcgR = pcgR; L.pcgG = pcgG;
         L.rowBase = rowBase; L.stride = stride; L.row = row; L.ty = ty; L.xChars = x_chars;
         L.rowDblH = rowDblH; L.blankLine = blankLine; L.blinkPhase = blinkPhase;
         L.attrOr = 0;

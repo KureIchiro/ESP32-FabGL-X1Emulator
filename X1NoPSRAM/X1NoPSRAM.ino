@@ -43,10 +43,10 @@
 #include "ym2151.h"
 
 // TTGO VGA32
-#define SD_SCLK 14
-#define SD_MISO 2
-#define SD_MOSI 12
-#define SD_CS   13
+// #define SD_SCLK 14
+// #define SD_MISO 2
+// #define SD_MOSI 12
+// #define SD_CS   13
 
 // ORANGE ESPer
 // #define SD_SCLK 14
@@ -55,10 +55,10 @@
 // #define SD_CS   13
 
 // Switch Science FabGL
-// #define SD_SCLK 14
-// #define SD_MISO 35
-// #define SD_MOSI 2
-// #define SD_CS   13
+#define SD_SCLK 14
+#define SD_MISO 35
+#define SD_MOSI 2
+#define SD_CS   13
 
 #define SOUND_RATE 32768
 
@@ -1544,14 +1544,7 @@ void setup() {
     }
     for (int i = 0; i < X1_RAM_IRAM_SHADOW_SZ / sizeof(uint32_t); i++) x1_ram_iram_shadow[i] = 0;
   }
-  const char *kvramWhere = "internal RAM";
-  x1_kvram = (uint32_t*)heap_caps_malloc(0x800, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
-  if (!x1_kvram) { x1_kvram = (uint32_t*)heap_caps_malloc(0x800, iramCaps); kvramWhere = "IRAM"; }
-  if (!x1_kvram) kvramWhere = "none";
-  Serial.printf("RAM 0000h-0FFFh: %s | kanji VRAM: %s | internal RAM free: %u (largest %u)\n",
-                lowRamFast ? "internal RAM" : "IRAM (32-bit)", kvramWhere,
-                (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL),
-                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
+  x1_kvram = nullptr;
   for (int i = 0; i < X1_RAM_BLOCKS; i++) if (x1_ram_block[i]) memset(x1_ram_block[i], 0, X1_RAM_BLOCK_SZ);
 
   for (int i = 0; i < NUM_DRIVES; i++) {
@@ -1597,6 +1590,18 @@ void setup() {
     canvas->drawText(8, 24, "PUT ROMS IN /X1/ ON SD CARD");
     while (1) delay(1000);
   }
+
+  // Disk browsing needs a contiguous heap block; allocate Kanji VRAM after the boot menu.
+  const char *kvramWhere = "IRAM";
+  x1_kvram = (uint32_t*)heap_caps_malloc(0x800, iramCaps);
+  if (!x1_kvram) {
+    x1_kvram = (uint32_t*)heap_caps_malloc(0x800, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    kvramWhere = x1_kvram ? "internal RAM fallback" : "none";
+  }
+  Serial.printf("RAM 0000h-0FFFh: %s | kanji VRAM: %s | internal RAM free: %u (largest %u)\n",
+                lowRamFast ? "internal RAM" : "IRAM (32-bit)", kvramWhere,
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
 
   soundGenerator.play(true);
 

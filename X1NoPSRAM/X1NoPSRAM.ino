@@ -13,6 +13,13 @@
  *  /X1/FONT.ROM    : ANKフォント (2KB, 8x8x256文字)
  *  /X1/のD88ファイル : ディスクイメージ（サブフォルダにも配置可。起動メニューで選択）
  *
+ * 【2026-12-07】
+ *  ・SD: エミュレーションを始めたあとはヒープを使わない(POSIX のファイルと FatFs のフォルダの一覧、固定の長さのパス)。
+ *    ディスクの入れ替えができなかったのを直した。セクタを書いたら fsync。Shift+F12 はファイルを閉じて SD を外してから再起動
+ *  ・アクセスランプ(画面の一番下のラインの左端。緑 = 読む、赤 = 書く、黄 = 失敗)
+ *  ・漢字 VRAM は起動の最後に取る(内部 RAM の最大の空きが 4KB を下回るなら取らない)
+ *  ・起動メニューに SD(SD のピン。ESP32 の NVS に保存。emu_settings.h)
+ *
  *  カセットテープは対応しない。
  * ============================================================================
  */
@@ -25,6 +32,10 @@
 #include <stdlib.h>
 #include <SPI.h>
 #include <SD.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include "ff.h"
 #if __has_include("emu_switch.h")
 #include "emu_switch.h"
 #define EMU_SWITCH 1
@@ -32,6 +43,7 @@
 #define EMU_SWITCH 0
 #endif
 #include <fabgl.h>
+#include "emu_settings.h"
 #include <algorithm>
 #include "soc/rtc_wdt.h"
 #include "esp_task_wdt.h"
@@ -211,22 +223,23 @@ static const char *x1KeyName(uint8_t k) {
   return "?";
 }
 
+static int sdOpen(const char *path, int flags);
 static void loadJoyKeys() {
-  File f = SD.open(JOYKEY_FILE, FILE_READ);
-  if (!f) return;
+  const int fd = sdOpen(JOYKEY_FILE, O_RDONLY);
+  if (fd < 0) return;
   uint8_t b[4];
-  if (f.read(b, 4) == 4) {
+  if (read(fd, b, 4) == 4) {
     joyToKeyOn = b[0] != 0;
     for (int i = 0; i < 3; i++) if (b[i + 1] < 0x80) joyButtonKey[i] = b[i + 1];
   }
-  f.close();
+  close(fd);
 }
 static void saveJoyKeys() {
-  File f = SD.open(JOYKEY_FILE, FILE_WRITE);
-  if (!f) return;
+  const int fd = sdOpen(JOYKEY_FILE, O_WRONLY | O_CREAT | O_TRUNC);
+  if (fd < 0) { Serial.println("JOYKEY save failed"); return; }
   uint8_t b[4] = { (uint8_t)(joyToKeyOn ? 1 : 0), joyButtonKey[0], joyButtonKey[1], joyButtonKey[2] };
-  f.write(b, 4);
-  f.close();
+  if (write(fd, b, 4) != 4 || fsync(fd) != 0) Serial.println("JOYKEY save failed");
+  close(fd);
 }
 
 static const int AY_BUFFER_SIZE = 512;
@@ -526,65 +539,150 @@ static uint32_t *x1_fdc_track_buf;
 static uint8_t *x1_gvram[GVRAM_PLANES];
 
 #define NUM_DRIVES 2
+#define SD_MOUNT     "/sd"
+#define X1_PATH_MAX  192
+#define X1_NAME_MAX  160
+static char sdVol[4] = "0:";
+struct SdPdrv : fs::SDFS { static uint8_t of(fs::SDFS &s) { return s.*(&SdPdrv::_pdrv); } };
+
+static int sdOpen(const char *path, int flags) {
+  char p[X1_PATH_MAX + 8];
+  const int k = snprintf(p, sizeof(p), SD_MOUNT "%s", path);
+  if (k <= 0 || k >= (int)sizeof(p)) { Serial.printf("SD path too long: %s\n", path); return -1; }
+  return open(p, flags);
+}
+static long sdFileSize(int fd) {
+  struct stat st;
+  return fstat(fd, &st) == 0 ? (long)st.st_size : -1;
+}
+static bool endsWithNoCase(const char *s, const char *suf) {
+  const size_t a = strlen(s), b = strlen(suf);
+  return a >= b && strcasecmp(s + a - b, suf) == 0;
+}
+static bool isRawImage(const char *path) { return endsWithNoCase(path, ".2D") || endsWithNoCase(path, ".FD"); }
+
 struct DriveFile {
-  File file;
+  int fd;
   uint32_t imageOffset;
   uint32_t imageSize;
   bool writable;
+  int image;
+  char path[X1_PATH_MAX];
 };
-static DriveFile driveFiles[NUM_DRIVES];
+static DriveFile driveFiles[NUM_DRIVES] = { { -1 }, { -1 } };
 static X1Drive x1_drives[NUM_DRIVES];
-static String  drive_path[NUM_DRIVES];
-static uint32_t driveOfs[NUM_DRIVES];
+
+enum { LAMP_WRITE = 9, LAMP_READ = 10, LAMP_ERROR = 11 };
+static const int LAMP_HOLD = 6, LAMP_BYTE0 = 2;
+static volatile uint32_t lampFrame = 0, lampUntil[NUM_DRIVES];
+static volatile uint8_t lampColor[NUM_DRIVES];
+static volatile bool lampErr[NUM_DRIVES];
+static uint8_t lampSaved[NUM_DRIVES][3], lampShown[NUM_DRIVES];
+static void lampAccess(int d, uint8_t color) {
+  if (d < 0 || d >= NUM_DRIVES) return;
+  if (lampColor[d] != LAMP_WRITE || (int32_t)(lampUntil[d] - lampFrame) <= 0) lampColor[d] = color;
+  lampUntil[d] = lampFrame + LAMP_HOLD;
+}
+static void lampFrameEnd() {
+  lampFrame = lampFrame + 1;
+  uint8_t *row = x1_scanline_rows ? x1_scanline_rows[X1_SCREEN_H - 1] : nullptr;
+  if (!row) return;
+  for (int d = 0; d < NUM_DRIVES; d++) {
+    uint8_t *p = row + LAMP_BYTE0 + d * 5;
+    const uint8_t want = lampErr[d] ? LAMP_ERROR : (int32_t)(lampUntil[d] - lampFrame) > 0 ? lampColor[d] : 0;
+    if (lampShown[d]) {
+      const uint8_t s = (uint8_t)(lampShown[d] * 0x11);
+      if (p[0] != s || p[1] != s || p[2] != s) lampShown[d] = 0;
+    }
+    if (want) {
+      if (!lampShown[d]) memcpy(lampSaved[d], p, 3);
+      const uint8_t s = (uint8_t)(want * 0x11);
+      p[0] = s; p[1] = s; p[2] = s;
+      lampShown[d] = want;
+    } else if (lampShown[d]) {
+      memcpy(p, lampSaved[d], 3);
+      lampShown[d] = 0;
+    }
+  }
+}
 
 static bool driveRead(void *context, uint32_t offset, uint8_t *dst, size_t size) {
   DriveFile *drive = static_cast<DriveFile *>(context);
-  if (!drive || !drive->file) {
+  if (!drive || drive->fd < 0) {
     Serial.println("SD read failed: disk handle is closed");
     return false;
   }
+  const int d = (int)(drive - driveFiles);
   if (offset > drive->imageSize || size > drive->imageSize - offset) {
     Serial.printf("SD read rejected: offset=%lu size=%u image=%lu\n",
                   (unsigned long)offset, (unsigned)size, (unsigned long)drive->imageSize);
     return false;
   }
-  if (!drive->file.seek(drive->imageOffset + offset)) {
-    Serial.printf("SD seek failed for read at %lu\n", (unsigned long)(drive->imageOffset + offset));
-    return false;
-  }
-  size_t done = drive->file.read(dst, size);
-  if (done != size) Serial.printf("SD read failed at %lu (%u/%u)\n",
-                                  (unsigned long)(drive->imageOffset + offset),
-                                  (unsigned)done, (unsigned)size);
-  return done == size;
+  lampAccess(d, LAMP_READ);
+  const uint32_t at = drive->imageOffset + offset;
+  const bool seekOk = lseek(drive->fd, (off_t)at, SEEK_SET) == (off_t)at;
+  const int done = seekOk ? (int)read(drive->fd, dst, size) : -1;
+  const bool ok = seekOk && done == (int)size;
+  if (!ok) Serial.printf("SD read failed at %lu (%d/%u)\n", (unsigned long)at, done, (unsigned)size);
+  lampErr[d] = !ok;
+  return ok;
 }
 
 static bool driveWrite(void *context, uint32_t offset, const uint8_t *src, size_t size) {
   DriveFile *drive = static_cast<DriveFile *>(context);
-  if (!drive || !drive->writable || !drive->file) {
+  if (!drive || !drive->writable || drive->fd < 0) {
     Serial.println("SD write failed: disk is not writable");
     return false;
   }
+  const int d = (int)(drive - driveFiles);
   if (offset > drive->imageSize || size > drive->imageSize - offset) {
     Serial.printf("SD write rejected: offset=%lu size=%u image=%lu\n",
                   (unsigned long)offset, (unsigned)size, (unsigned long)drive->imageSize);
     return false;
   }
-  if (!drive->file.seek(drive->imageOffset + offset)) {
-    Serial.printf("SD seek failed for write at %lu\n", (unsigned long)(drive->imageOffset + offset));
-    return false;
-  }
-  size_t done = drive->file.write(src, size);
-  drive->file.flush();
-  if (done != size) Serial.printf("SD write failed at %lu (%u/%u)\n",
-                                  (unsigned long)(drive->imageOffset + offset),
-                                  (unsigned)done, (unsigned)size);
-  return done == size;
+  lampAccess(d, LAMP_WRITE);
+  const uint32_t at = drive->imageOffset + offset;
+  const bool seekOk = lseek(drive->fd, (off_t)at, SEEK_SET) == (off_t)at;
+  const int done = seekOk ? (int)write(drive->fd, src, size) : -1;
+  const bool synced = done == (int)size && fsync(drive->fd) == 0;
+  const bool ok = seekOk && synced;
+  if (!ok) Serial.printf("SD write failed at %lu (%d/%u%s)\n", (unsigned long)at, done, (unsigned)size,
+                         done == (int)size ? ", sync" : "");
+  lampErr[d] = !ok;
+  lampAccess(d, LAMP_WRITE);
+  return ok;
 }
 
-static bool isRawImage(const String &path) {
-  String u = path; u.toUpperCase();
-  return u.endsWith(".2D") || u.endsWith(".FD");
+static void driveClose(int d) {
+  DriveFile &f = driveFiles[d];
+  if (f.fd < 0) return;
+  if (f.writable && fsync(f.fd) != 0) { Serial.printf("SD sync failed: FD%d\n", d); lampErr[d] = true; }
+  close(f.fd);
+  f.fd = -1;
+}
+static bool driveReopen(int d) {
+  DriveFile &f = driveFiles[d];
+  if (f.fd >= 0 || !f.path[0]) return true;
+  f.fd = sdOpen(f.path, f.writable ? O_RDWR : O_RDONLY);
+  return f.fd >= 0;
+}
+static void driveEject(int d) {
+  driveClose(d);
+  DriveFile &f = driveFiles[d];
+  f.writable = false;
+  f.imageOffset = f.imageSize = 0;
+  f.image = 0;
+  f.path[0] = 0;
+  x1FdcEject(x1_drives[d]);
+  lampErr[d] = false;
+}
+static void sdShutdownAndRestart() {
+  isPaused = true;
+  vTaskDelay(pdMS_TO_TICKS(60));
+  for (int d = 0; d < NUM_DRIVES; d++) driveClose(d);
+  SD.end();
+  delay(50);
+  esp_restart();
 }
 
 char msgBuf[64];
@@ -704,7 +802,7 @@ void updateKeyboard() {
     if (sc == 0x07 && !isE0) {
       if (!isBreak && !f12_held) {
         f12_held = true;
-        if (isShift) esp_restart();
+        if (isShift) sdShutdownAndRestart();
         isPaused = !isPaused;
         if (isPaused) { vTaskDelay(pdMS_TO_TICKS(40)); showStatus(PAUSE_MSG); }
         else x1VideoInvalidate();
@@ -796,11 +894,12 @@ static bool loadFileToPackedBuf(const char *path, uint32_t *buf, uint32_t maxSiz
   const uint32_t fillWord = (uint32_t)fillByte * 0x01010101u;
   for (uint32_t i = 0; i < maxSize / sizeof(uint32_t); i++) buf[i] = fillWord;
 
-  File f = SD.open(path, FILE_READ);
-  if (!f) {
+  const int fd = sdOpen(path, O_RDONLY);
+  if (fd < 0) {
     return false;
   }
-  uint32_t sz = f.size();
+  const long fsz = sdFileSize(fd);
+  uint32_t sz = fsz > 0 ? (uint32_t)fsz : 0;
   if (sz > maxSize) sz = maxSize;
   uint32_t done = 0;
   uint32_t word = fillWord;
@@ -809,8 +908,9 @@ static bool loadFileToPackedBuf(const char *path, uint32_t *buf, uint32_t maxSiz
   uint8_t scratch[256];
   while (done < sz) {
     size_t chunk = min(sizeof(scratch), (size_t)(sz - done));
-    size_t n = f.read(scratch, chunk);
-    if (n == 0) break;
+    const int r = (int)read(fd, scratch, chunk);
+    if (r <= 0) break;
+    const size_t n = (size_t)r;
     for (size_t i = 0; i < n; i++) {
       const uint32_t shift = (uint32_t)lane * 8;
       word = (word & ~(0xFFu << shift)) | ((uint32_t)scratch[i] << shift);
@@ -823,7 +923,7 @@ static bool loadFileToPackedBuf(const char *path, uint32_t *buf, uint32_t maxSiz
     done += n;
   }
   if (lane) buf[wordIndex] = word;
-  f.close();
+  close(fd);
   if (done == 0) Serial.printf("ROM read failed: %s\n", path);
   return done > 0;
 }
@@ -872,7 +972,7 @@ static void insertD88Item(const char *name, int kind, int direction) {
   }
 }
 
-static void listD88Files(const String &path, bool canGoUp, int direction,
+static void listD88Files(const char *path, bool canGoUp, int direction,
                          const char *anchorName, int anchorKind,
                          const char *targetName, int *targetKind) {
   d88ItemCount = 0;
@@ -904,37 +1004,28 @@ static void listD88Files(const String &path, bool canGoUp, int direction,
   if (canGoUp) consider("..", 0);
   else consider(ITEM_NONE, 3);
 
-  File dir = SD.open(path.c_str());
-  if (!dir) {
-    Serial.printf("SD directory open failed: %s\n", path.c_str());
+  char fp[X1_PATH_MAX + 4];
+  FF_DIR dir;
+  FILINFO fno;
+  const int fk = snprintf(fp, sizeof(fp), "%s%s", sdVol, path);
+  if (fk <= 0 || fk >= (int)sizeof(fp) || f_opendir(&dir, fp) != FR_OK) {
+    Serial.printf("SD directory open failed: %s\n", path);
   } else {
     bool nameTruncated = false;
-    File e;
-    while ((e = dir.openNextFile())) {
-      String name = e.name();
-      int s = name.lastIndexOf('/');
-      if (s >= 0) name = name.substring(s + 1);
-      if (name.length() && name[0] != '.' && name != "System Volume Information") {
-        int kind = 0;
-        if (e.isDirectory()) kind = 1;
-        else {
-          String upper = name; upper.toUpperCase();
-          if (upper.endsWith(".D88") || isRawImage(upper)) kind = 2;
-        }
-        if (kind) {
-          if (name.length() >= sizeof(d88Items[0].name)) {
-            nameTruncated = true;
-          } else {
-            consider(name.c_str(), kind);
-          }
-        }
-      }
-      e.close();
+    while (f_readdir(&dir, &fno) == FR_OK && fno.fname[0]) {
+      const char *name = fno.fname;
+      if (name[0] == '.' || strcmp(name, "System Volume Information") == 0) continue;
+      int kind = 0;
+      if (fno.fattrib & AM_DIR) kind = 1;
+      else if (endsWithNoCase(name, ".D88") || isRawImage(name)) kind = 2;
+      if (!kind) continue;
+      if (strlen(name) >= sizeof(d88Items[0].name)) nameTruncated = true;
+      else consider(name, kind);
     }
-    dir.close();
+    f_closedir(&dir);
     if (nameTruncated && direction == 0)
       Serial.printf("SD skipped filename longer than %u bytes: %s\n",
-                    (unsigned)sizeof(d88Items[0].name) - 1, path.c_str());
+                    (unsigned)sizeof(d88Items[0].name) - 1, path);
   }
   if (direction < 0) {
     d88HasPrevious = eligibleCount > d88ItemCount;
@@ -945,19 +1036,21 @@ static void listD88Files(const String &path, bool canGoUp, int direction,
   }
 }
 
-static int listD88Images(const String &path, D88Image *out, int max) {
-  File f = SD.open(path.c_str(), FILE_READ);
-  if (!f) return 0;
+static int listD88Images(const char *path, D88Image *out, int max) {
+  const int fd = sdOpen(path, O_RDONLY);
+  if (fd < 0) return 0;
+  const long fsz = sdFileSize(fd);
+  if (fsz < 0) { close(fd); return 0; }
   if (isRawImage(path)) {
-    out[0].ofs = 0; out[0].size = f.size(); out[0].name[0] = 0;
-    f.close();
+    if (max > 0) { out[0].ofs = 0; out[0].size = (uint32_t)fsz; out[0].name[0] = 0; }
+    close(fd);
     return max > 0 ? 1 : 0;
   }
-  uint32_t total = f.size(), o = 0;
+  uint32_t total = (uint32_t)fsz, o = 0;
   int n = 0;
   uint8_t h[0x20];
   while (n < max && o + 0x2B0 <= total) {
-    if (!f.seek(o) || f.read(h, 0x20) != 0x20) break;
+    if (lseek(fd, (off_t)o, SEEK_SET) != (off_t)o || read(fd, h, 0x20) != 0x20) break;
     uint32_t sz = h[0x1C] | (h[0x1D] << 8) | (h[0x1E] << 16) | ((uint32_t)h[0x1F] << 24);
     if (sz < 0x2B0 || o + sz > total) {
       if (n > 0) break;
@@ -970,42 +1063,51 @@ static int listD88Images(const String &path, D88Image *out, int max) {
     n++;
     o += sz;
   }
-  f.close();
+  close(fd);
   return n;
 }
+static int diskImageCount(const char *name) {
+  if (!name[0]) return 0;
+  char path[X1_PATH_MAX];
+  snprintf(path, sizeof(path), "/X1/%s", name);
+  D88Image imgs[D88_MAX_IMAGES];
+  return listD88Images(path, imgs, D88_MAX_IMAGES);
+}
 
-static bool loadD88ToDrive(int driveNo, const String &path, int image) {
+static bool loadD88ToDrive(int driveNo, const char *path, int image) {
   X1Drive &drv = x1_drives[driveNo];
   DriveFile &drive = driveFiles[driveNo];
-  D88Image imgs[D88_MAX_IMAGES];
-  int n = listD88Images(path, imgs, D88_MAX_IMAGES);
-  if (image < 0 || image >= n) return false;
-  const bool raw = isRawImage(path);
-  if (drive.file) drive.file.close();
-  x1FdcEject(drv);
-  drive.file = SD.open(path.c_str(), "r+");
-  drive.writable = (bool)drive.file;
-  if (!drive.file) drive.file = SD.open(path.c_str(), FILE_READ);
-  if (!drive.file) {
-    Serial.printf("disk open failed: %s\n", path.c_str());
-    drive_path[driveNo] = "";
+  if (strlen(path) >= sizeof(drive.path)) {
+    Serial.printf("disk path too long: %s\n", path);
     return false;
   }
+  D88Image imgs[D88_MAX_IMAGES];
+  const int n = listD88Images(path, imgs, D88_MAX_IMAGES);
+  if (image < 0 || image >= n) return false;
+  const bool raw = isRawImage(path);
+  driveEject(driveNo);
+  int fd = sdOpen(path, O_RDWR);
+  drive.writable = fd >= 0;
+  if (fd < 0) fd = sdOpen(path, O_RDONLY);
+  if (fd < 0) {
+    Serial.printf("disk open failed: %s\n", path);
+    drive.writable = false;
+    return false;
+  }
+  drive.fd = fd;
   drive.imageOffset = imgs[image].ofs;
   drive.imageSize = imgs[image].size;
   drv.context = &drive;
   drv.read = driveRead;
   drv.write = drive.writable ? driveWrite : nullptr;
-  bool ok = raw ? x1FdcMountRaw(drv, drive.imageSize) : x1FdcMountD88(drv, drive.imageSize);
+  const bool ok = raw ? x1FdcMountRaw(drv, drive.imageSize) : x1FdcMountD88(drv, drive.imageSize);
   if (ok) {
-    drive_path[driveNo] = path;
-    driveOfs[driveNo] = imgs[image].ofs;
-    Serial.printf("Disk loaded: %s%s\n", path.c_str(), drv.protect ? " (write protected)" : "");
+    snprintf(drive.path, sizeof(drive.path), "%s", path);
+    drive.image = image;
+    Serial.printf("Disk loaded: %s%s\n", path, drv.protect ? " (write protected)" : "");
   } else {
-    Serial.printf("disk image is invalid or unsupported: %s\n", path.c_str());
-    drive.file.close();
-    x1FdcEject(drv);
-    drive_path[driveNo] = "";
+    Serial.printf("disk image is invalid or unsupported: %s\n", path);
+    driveEject(driveNo);
   }
   return ok;
 }
@@ -1016,28 +1118,33 @@ static void showDriveWriteStatus(int driveNo) {
   flashStatus(msg, 1500);
   if (isPaused) showStatus(msg);
 }
-static String selectD88File(const char *title, const String &current) {
-  const String base = "/X1";
-  String sub = "", want = current;
-  int slash = current.lastIndexOf('/');
-  if (current != ITEM_NONE && slash >= 0) { sub = current.substring(0, slash); want = current.substring(slash + 1); }
+static int selectD88File(const char *title, const char *current, char *out, size_t outN) {
+  char sub[X1_NAME_MAX] = "", want[128] = "";
+  const char *slash = strrchr(current, '/');
+  if (strcmp(current, ITEM_NONE) != 0 && slash) {
+    snprintf(sub, sizeof(sub), "%.*s", (int)(slash - current), current);
+    snprintf(want, sizeof(want), "%s", slash + 1);
+  } else {
+    snprintf(want, sizeof(want), "%s", current);
+  }
   canvas->selectFont(&fabgl::FONT_8x8);
   auto kb = PS2Controller.keyboard();
   const int visible = MAX_D88_ITEMS;
 
   for (;;) {
-    String path = base + (sub == "" ? "" : "/" + sub);
+    char path[X1_PATH_MAX];
+    snprintf(path, sizeof(path), "/X1%s%s", sub[0] ? "/" : "", sub);
     int targetKind = -1;
-    listD88Files(path, sub != "", 0, nullptr, -1, want.c_str(), &targetKind);
+    listD88Files(path, sub[0] != 0, 0, nullptr, -1, want, &targetKind);
     int cursor = 0;
     auto findWantedItem = [&]() {
       for (int i = 0; i < d88ItemCount; i++) {
-        if (want.equals(d88Items[i].name)) { cursor = i; return true; }
+        if (strcmp(want, d88Items[i].name) == 0) { cursor = i; return true; }
       }
       return false;
     };
-    if (want.length() && !findWantedItem() && targetKind >= 0) {
-      listD88Files(path, sub != "", 1, want.c_str(), targetKind, nullptr, nullptr);
+    if (want[0] && !findWantedItem() && targetKind >= 0) {
+      listD88Files(path, sub[0] != 0, 1, want, targetKind, nullptr, nullptr);
       cursor = 0;
       findWantedItem();
     }
@@ -1050,11 +1157,11 @@ static String selectD88File(const char *title, const String &current) {
       canvas->fillRectangle(8, y, 639, y + 7);
       if (idx < 0 || idx >= d88ItemCount) return;
       const D88Item &it = d88Items[idx];
-      String label = it.name;
-      if (it.kind != 2 && it.kind != 3) label += "/";
+      char label[sizeof(it.name) + 2];
+      snprintf(label, sizeof(label), "%s%s", it.name, (it.kind != 2 && it.kind != 3) ? "/" : "");
       canvas->setPenColor(idx == cursor ? fabgl::Color::BrightYellow
                           : (it.kind == 2 || it.kind == 3) ? fabgl::Color::BrightWhite : fabgl::Color::BrightCyan);
-      canvas->drawText(16, y, label.c_str());
+      canvas->drawText(16, y, label);
     };
     int listTop = 0;
     auto draw = [&]() {
@@ -1067,10 +1174,12 @@ static String selectD88File(const char *title, const String &current) {
         canvas->setPenColor(fabgl::Color::BrightWhite);
         canvas->drawText(8, 8, title);
         canvas->drawText(8, 16, "UP/DOWN:SELECT EDGE:PAGE ENTER:OK BS:UP ESC:CANCEL");
-        String shown = path + "/";
-        if (shown.length() > 76) shown = "..." + shown.substring(shown.length() - 73);
+        char shown[80];
+        const size_t pl = strlen(path);
+        if (pl + 1 > 76) snprintf(shown, sizeof(shown), "...%s/", path + pl - 72);
+        else snprintf(shown, sizeof(shown), "%s/", path);
         canvas->setPenColor(fabgl::Color::BrightCyan);
-        canvas->drawText(8, 24, shown.c_str());
+        canvas->drawText(8, 24, shown);
       }
       if (shownTop < 0 || top != shownTop) {
         for (int i = 0; i < visible; i++) drawItem(top + i, top);
@@ -1081,10 +1190,17 @@ static String selectD88File(const char *title, const String &current) {
       shownTop = top;
       shownCursor = cursor;
     };
+    auto showError = [&](const char *m) {
+      Serial.printf("SD: %s\n", m);
+      canvas->setBrushColor(fabgl::Color::BrightBlue);
+      canvas->fillRectangle(8, 24, 639, 31);
+      canvas->setPenColor(fabgl::Color::BrightRed);
+      canvas->drawText(8, 24, m);
+    };
     auto loadNextPage = [&](int anchorIndex) {
       if (!d88HasNext || anchorIndex < 0 || anchorIndex >= d88ItemCount) return false;
       D88Item anchor = d88Items[anchorIndex];
-      listD88Files(path, sub != "", 1, anchor.name, anchor.kind, nullptr, nullptr);
+      listD88Files(path, sub[0] != 0, 1, anchor.name, anchor.kind, nullptr, nullptr);
       cursor = 0;
       shownTop = shownCursor = -1;
       return true;
@@ -1092,7 +1208,7 @@ static String selectD88File(const char *title, const String &current) {
     auto loadPreviousPage = [&](int anchorIndex) {
       if (!d88HasPrevious || anchorIndex < 0 || anchorIndex >= d88ItemCount) return false;
       D88Item anchor = d88Items[anchorIndex];
-      listD88Files(path, sub != "", -1, anchor.name, anchor.kind, nullptr, nullptr);
+      listD88Files(path, sub[0] != 0, -1, anchor.name, anchor.kind, nullptr, nullptr);
       cursor = d88ItemCount - 1;
       shownTop = shownCursor = -1;
       return true;
@@ -1114,20 +1230,25 @@ static String selectD88File(const char *title, const String &current) {
             if (cursor < d88ItemCount - 1) { cursor++; draw(); }
             else if (d88HasNext && loadNextPage(cursor)) draw();
           }
-          else if ((sc == 0x66 && sub != "") || (sc == 0x5A && d88Items[cursor].kind == 0)) {
-            int p = sub.lastIndexOf('/');
-            want = p >= 0 ? sub.substring(p + 1) : sub;
-            sub = p >= 0 ? sub.substring(0, p) : "";
+          else if ((sc == 0x66 && sub[0]) || (sc == 0x5A && d88Items[cursor].kind == 0)) {
+            char *up = strrchr(sub, '/');
+            if (up) { snprintf(want, sizeof(want), "%s", up + 1); *up = 0; }
+            else { snprintf(want, sizeof(want), "%s", sub); sub[0] = 0; }
             changeDir = true;
           } else if (sc == 0x5A && d88Items[cursor].kind == 1) {
-            sub = sub == "" ? String(d88Items[cursor].name) : sub + "/" + d88Items[cursor].name;
-            want = "";
-            changeDir = true;
+            char next[X1_NAME_MAX];
+            const int k = sub[0] ? snprintf(next, sizeof(next), "%s/%s", sub, d88Items[cursor].name)
+                                 : snprintf(next, sizeof(next), "%s", d88Items[cursor].name);
+            if (k <= 0 || k >= (int)sizeof(next)) showError("PATH TOO LONG");
+            else { memcpy(sub, next, sizeof(sub)); want[0] = 0; changeDir = true; }
           } else if (sc == 0x5A) {
             const D88Item &it = d88Items[cursor];
-            return (it.kind == 3 || sub == "") ? String(it.name) : sub + "/" + it.name;
+            if (it.kind == 3) return 0;
+            const int k = sub[0] ? snprintf(out, outN, "%s/%s", sub, it.name) : snprintf(out, outN, "%s", it.name);
+            if (k <= 0 || k >= (int)outN) showError("PATH TOO LONG");
+            else return 1;
           } else if (sc == 0x76) {
-            return "";
+            return -1;
           }
         }
         isBreak = false; isE0 = false;
@@ -1185,40 +1306,48 @@ static int selectD88Image(const char *title, const D88Image *imgs, int n, int cu
   }
 }
 
-static String bootDisk[NUM_DRIVES];
-static int bootImage[NUM_DRIVES];
-static String lastChosen;
-static String dirOf(const String &f) { int s = f.lastIndexOf('/'); return s >= 0 ? f.substring(0, s) : String(""); }
+static char bootDisk[NUM_DRIVES][X1_NAME_MAX];
+static int bootImage[NUM_DRIVES], bootCount[NUM_DRIVES];
+static char lastChosen[X1_NAME_MAX];
+static bool sameDir(const char *a, const char *b) {
+  const char *sa = strrchr(a, '/'), *sb = strrchr(b, '/');
+  const size_t la = sa ? (size_t)(sa - a) : 0, lb = sb ? (size_t)(sb - b) : 0;
+  return la == lb && strncmp(a, b, la) == 0;
+}
 
-static bool chooseDisk(int d, String &file, int &image, const String &otherFile, int otherImage) {
-  String recent = lastChosen != "" ? lastChosen : otherFile;
-  String start = file;
-  if (recent != "" && (file == "" || dirOf(file) != dirOf(recent))) start = recent;
-  String sel = selectD88File(d ? "X1  SELECT DISK FOR FD1" : "X1  SELECT DISK FOR FD0",
-                             start == "" ? String(ITEM_NONE) : start);
-  if (sel == "") return false;
-  if (sel == ITEM_NONE) { file = ""; image = 0; return true; }
+static bool chooseDisk(int d, char *file, int &image, const char *otherFile, int otherImage) {
+  const char *recent = lastChosen[0] ? lastChosen : otherFile;
+  const char *start = file;
+  if (recent[0] && (!file[0] || !sameDir(file, recent))) start = recent;
+  char sel[X1_NAME_MAX];
+  const int r = selectD88File(d ? "X1  SELECT DISK FOR FD1" : "X1  SELECT DISK FOR FD0",
+                              start[0] ? start : ITEM_NONE, sel, sizeof(sel));
+  if (r < 0) return false;
+  if (r == 0) { file[0] = 0; image = 0; return true; }
+  char path[X1_PATH_MAX];
+  snprintf(path, sizeof(path), "/X1/%s", sel);
   D88Image imgs[D88_MAX_IMAGES];
-  int n = listD88Images("/X1/" + sel, imgs, D88_MAX_IMAGES);
+  int n = listD88Images(path, imgs, D88_MAX_IMAGES);
   int img = 0;
   if (n > 1) {
-    int def = (sel == file) ? image : (sel == otherFile) ? otherImage + (d == 1 ? 1 : -1) : (d == 1 ? 1 : 0);
+    int def = strcmp(sel, file) == 0 ? image : strcmp(sel, otherFile) == 0 ? otherImage + (d == 1 ? 1 : -1) : (d == 1 ? 1 : 0);
     if (def < 0) def = 0;
     if (def >= n) def = n - 1;
-    img = selectD88Image(sel.c_str(), imgs, n, def);
+    img = selectD88Image(sel, imgs, n, def);
     if (img < 0) return false;
   }
-  file = sel;
+  memcpy(file, sel, X1_NAME_MAX);
   image = img;
-  lastChosen = sel;
+  memcpy(lastChosen, sel, sizeof(lastChosen));
   return true;
 }
 
+static const int MENU_SD = 6;
 #if EMU_SWITCH
-static const int MENU_NEXT = 6, MENU_RUN = 7;
+static const int MENU_NEXT = 7, MENU_RUN = 8;
 static int emuNext = -1;
 #else
-static const int MENU_RUN = 6;
+static const int MENU_RUN = 7;
 #endif
 static char menuShown[MENU_RUN + 3][100];
 static bool menuValid = false;
@@ -1239,10 +1368,9 @@ static void bootMenuDraw(int cursor, const char *msg, int capture = -1) {
     char line[96];
     switch (i) {
       case 0: case 1: {
-        D88Image imgs[D88_MAX_IMAGES];
-        int n = bootDisk[i] == "" ? 0 : listD88Images("/X1/" + bootDisk[i], imgs, D88_MAX_IMAGES);
-        if (n > 1) snprintf(line, sizeof(line), "Fd%d     : %.50s [%d/%d]", i, bootDisk[i].c_str(), bootImage[i] + 1, n);
-        else snprintf(line, sizeof(line), "Fd%d     : %.60s", i, bootDisk[i].c_str());
+        const int n = bootDisk[i][0] ? bootCount[i] : 0;
+        if (n > 1) snprintf(line, sizeof(line), "Fd%d     : %.50s [%d/%d]", i, bootDisk[i], bootImage[i] + 1, n);
+        else snprintf(line, sizeof(line), "Fd%d     : %.60s", i, bootDisk[i]);
         break;
       }
       case 2: snprintf(line, sizeof(line), "JoyToKey: %s", joyToKeyOn ? "ON" : "OFF"); break;
@@ -1250,6 +1378,7 @@ static void bootMenuDraw(int cursor, const char *msg, int capture = -1) {
         if (i == capture) snprintf(line, sizeof(line), "Joy B%d  : PRESS A KEY...", i - 2);
         else snprintf(line, sizeof(line), "Joy B%d  : %s", i - 2, x1KeyName(joyButtonKey[i - 3]));
         break;
+      case MENU_SD: { char m[48]; emuSdLabel(m, sizeof(m)); snprintf(line, sizeof(line), "SD      : %s", m); break; }
 #if EMU_SWITCH
       case MENU_NEXT: { char m[48]; emuNextLabel(emuNext, "X1", m, sizeof(m)); snprintf(line, sizeof(line), "Next    : %s", m); break; }
 #endif
@@ -1267,6 +1396,10 @@ static void bootMenuDraw(int cursor, const char *msg, int capture = -1) {
     canvas->drawText(X0, y, line);
   }
   const char *help = capture >= 0 ? "PRESS THE KEY FOR THIS JOYSTICK BUTTON (F6-F12: CANCEL)"
+                  : cursor == MENU_SD ? "LEFT/RIGHT/ENTER: CHANGE   (SAVED IN ESP32, USED AFTER RESET)"
+#if EMU_SWITCH
+                  : cursor == MENU_NEXT ? "LEFT/RIGHT: SELECT   ENTER: DECIDE (WRITTEN TO SD)"
+#endif
                                   : "UP/DOWN: SELECT   ENTER: CHANGE / RUN   (JOYTOKEY: NUMPAD 1-9)";
   const char *texts[2] = { help, msg ? msg : "" };
   for (int k = 0; k < 2; k++) {
@@ -1312,24 +1445,33 @@ static void x1BootMenu() {
         else if (sc == 0x72 && isE0) { pos = (pos + 1) % NITEMS; redraw = true; }
         else if (sc == 0x5A && pos >= 3 && pos <= 5) { capture = pos; redraw = true; }
         else if (sc == 0x5A && pos == 2) { joyToKeyOn = !joyToKeyOn; joyChanged = true; redraw = true; }
+        else if (pos == MENU_SD && (sc == 0x6B || sc == 0x7D)) { emuSdStep(-1); redraw = true; }
+        else if (pos == MENU_SD && (sc == 0x74 || sc == 0x7A || sc == 0x5A)) { emuSdStep(1); redraw = true; }
 #if EMU_SWITCH
-        else if (sc == 0x5A && pos == MENU_NEXT) { emuNext = emuNextCycle(emuNext, "X1"); redraw = true; }
+        else if (pos == MENU_NEXT && (sc == 0x6B || sc == 0x7D)) { emuNext = emuNextStep(emuNext, -1, "X1"); redraw = true; }
+        else if (pos == MENU_NEXT && (sc == 0x74 || sc == 0x7A)) { emuNext = emuNextStep(emuNext, 1, "X1"); redraw = true; }
+        else if (sc == 0x5A && pos == MENU_NEXT) { msg = emuNextCommit(emuNext) ? nullptr : "NEXT.TXT WRITE ERROR"; redraw = true; }
 #endif
         else if (sc == 0x5A) {
           msg = nullptr;
           if (pos == 0 || pos == 1) {
             bootMenuInvalidate();
-            if (chooseDisk(pos, bootDisk[pos], bootImage[pos], bootDisk[pos ^ 1], bootImage[pos ^ 1]) && pos == 0 && bootDisk[0] != "" && bootDisk[1] == "") {
-              D88Image imgs[D88_MAX_IMAGES];
-              if (bootImage[0] + 1 < listD88Images("/X1/" + bootDisk[0], imgs, D88_MAX_IMAGES)) {
-                bootDisk[1] = bootDisk[0];
+            if (chooseDisk(pos, bootDisk[pos], bootImage[pos], bootDisk[pos ^ 1], bootImage[pos ^ 1])) {
+              bootCount[pos] = diskImageCount(bootDisk[pos]);
+              if (pos == 0 && bootDisk[0][0] && !bootDisk[1][0] && bootImage[0] + 1 < bootCount[0]) {
+                memcpy(bootDisk[1], bootDisk[0], X1_NAME_MAX);
                 bootImage[1] = bootImage[0] + 1;
+                bootCount[1] = bootCount[0];
               }
             }
           } else {
+            if (joyChanged) { saveJoyKeys(); joyChanged = false; }
             bootMenuDraw(pos, "LOADING...");
-            for (int d = 0; d < NUM_DRIVES && !msg; d++)
-              if (bootDisk[d] != "" && !loadD88ToDrive(d, "/X1/" + bootDisk[d], bootImage[d])) msg = d ? "FD1 LOAD ERROR" : "FD0 LOAD ERROR";
+            for (int d = 0; d < NUM_DRIVES && !msg; d++) {
+              char path[X1_PATH_MAX];
+              snprintf(path, sizeof(path), "/X1/%s", bootDisk[d]);
+              if (bootDisk[d][0] && !loadD88ToDrive(d, path, bootImage[d])) msg = d ? "FD1 LOAD ERROR" : "FD0 LOAD ERROR";
+            }
             if (!msg) break;
           }
           redraw = true;
@@ -1352,33 +1494,31 @@ static void showStatus(const char *msg) {
   canvas->waitCompletion();
 }
 
-static void driveDisk(int d, String &file, int &image) {
-  file = drive_path[d].startsWith("/X1/") ? drive_path[d].substring(4) : String("");
-  image = 0;
-  if (file != "") {
-    D88Image imgs[D88_MAX_IMAGES];
-    int n = listD88Images(drive_path[d], imgs, D88_MAX_IMAGES);
-    for (int i = 0; i < n; i++) if (imgs[i].ofs == driveOfs[d]) image = i;
-  }
+static void driveDisk(int d, char *file, int &image) {
+  const char *p = driveFiles[d].path;
+  snprintf(file, X1_NAME_MAX, "%s", strncmp(p, "/X1/", 4) == 0 ? p + 4 : "");
+  image = file[0] ? driveFiles[d].image : 0;
 }
 
 static void swapDisk(int d) {
-  String file, other;
+  char file[X1_NAME_MAX], other[X1_NAME_MAX];
   int image, otherImage;
   driveDisk(d, file, image);
   driveDisk(d ^ 1, other, otherImage);
+  driveClose(d);
   bool err = false;
   if (chooseDisk(d, file, image, other, otherImage)) {
-    if (file == "") {
-      if (driveFiles[d].file) driveFiles[d].file.close();
-      driveFiles[d].writable = false;
-      driveFiles[d].imageOffset = 0;
-      driveFiles[d].imageSize = 0;
-      x1FdcEject(x1_drives[d]);
-      drive_path[d] = "";
-      driveOfs[d] = 0;
+    if (!file[0]) driveEject(d);
+    else {
+      char path[X1_PATH_MAX];
+      snprintf(path, sizeof(path), "/X1/%s", file);
+      if (!loadD88ToDrive(d, path, image)) err = true;
     }
-    else if (!loadD88ToDrive(d, "/X1/" + file, image)) err = true;
+  }
+  if (driveFiles[d].path[0] && driveFiles[d].fd < 0 && !driveReopen(d)) {
+    Serial.printf("FD%d reopen failed: %s\n", d, driveFiles[d].path);
+    driveEject(d);
+    err = true;
   }
   canvas->setBrushColor(fabgl::Color::Black);
   canvas->clear();
@@ -1427,6 +1567,7 @@ void cpuTask(void *pvParameters) {
       }
     }
     x1FrameTick();
+    lampFrameEnd();
 
     msAccum += 17;
     while (msAccum > 0) { x1FdcTick1ms(); msAccum -= 1; }
@@ -1464,9 +1605,11 @@ void setup() {
   DisplayController.setResolution("\"640x200@60Hz\" 25.175 640 656 752 800 200 225 226 262 -HSync -VSync DoubleScan",
                                   -1, -1, false);
 
-  SPI.begin(SD_SCLK, SD_MISO, SD_MOSI, SD_CS);
+  emuSdLoad(SD_SCLK, SD_MISO, SD_MOSI, SD_CS);
+  SPI.begin(emuSd.sclk, emuSd.miso, emuSd.mosi, emuSd.cs);
   bool romOK = false;
-  bool sdOK = SD.begin(SD_CS, SPI, 4000000, "/sd", NUM_DRIVES);
+  bool sdOK = SD.begin(emuSd.cs, SPI, 4000000, SD_MOUNT, NUM_DRIVES);
+  if (sdOK) snprintf(sdVol, sizeof(sdVol), "%u:", (unsigned)SdPdrv::of(SD));
 
 #if X1_OPM_BOARD
   opmQueue = (volatile uint32_t *)heap_caps_malloc(sizeof(uint32_t) * OPM_QUEUE,
@@ -1544,7 +1687,10 @@ void setup() {
     }
     for (int i = 0; i < X1_RAM_IRAM_SHADOW_SZ / sizeof(uint32_t); i++) x1_ram_iram_shadow[i] = 0;
   }
-  x1_kvram = nullptr;
+  Serial.printf("RAM 0000h-0FFFh: %s | internal RAM free: %u (largest %u)\n",
+                lowRamFast ? "internal RAM" : "IRAM (32-bit)",
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
   for (int i = 0; i < X1_RAM_BLOCKS; i++) if (x1_ram_block[i]) memset(x1_ram_block[i], 0, X1_RAM_BLOCK_SZ);
 
   for (int i = 0; i < NUM_DRIVES; i++) {
@@ -1563,6 +1709,7 @@ void setup() {
   psgGen.initializeOPM();
 #endif
 
+  if (!sdOK) emuSdFailCanvas(canvas, PS2Controller.keyboard(), 640);
   if (sdOK) {
 #if EMU_SWITCH
     emuSwitchCheck("X1");
@@ -1591,18 +1738,6 @@ void setup() {
     while (1) delay(1000);
   }
 
-  // Disk browsing needs a contiguous heap block; allocate Kanji VRAM after the boot menu.
-  const char *kvramWhere = "IRAM";
-  x1_kvram = (uint32_t*)heap_caps_malloc(0x800, iramCaps);
-  if (!x1_kvram) {
-    x1_kvram = (uint32_t*)heap_caps_malloc(0x800, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
-    kvramWhere = x1_kvram ? "internal RAM fallback" : "none";
-  }
-  Serial.printf("RAM 0000h-0FFFh: %s | kanji VRAM: %s | internal RAM free: %u (largest %u)\n",
-                lowRamFast ? "internal RAM" : "IRAM (32-bit)", kvramWhere,
-                (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL),
-                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
-
   soundGenerator.play(true);
 
   DisplayController.processPrimitives();
@@ -1618,6 +1753,20 @@ void setup() {
     }
   }
   x1VideoBuildTables();
+
+  {
+    const size_t KVRAM_RESERVE = 4096;
+    const uint32_t kvCaps[2] = { MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL, iramCaps };
+    const char *kvName[2] = { "internal RAM", "IRAM" }, *kvramWhere = "none";
+    for (int k = 0; k < 2 && !x1_kvram; k++) {
+      uint32_t *kv = (uint32_t *)heap_caps_malloc(0x800, kvCaps[k]);
+      if (kv && heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL) < KVRAM_RESERVE) { heap_caps_free(kv); kv = nullptr; }
+      if (kv) { x1_kvram = kv; kvramWhere = kvName[k]; }
+    }
+    Serial.printf("kanji VRAM: %s | internal RAM free: %u (largest %u)\n", kvramWhere,
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
+  }
 
   X1Memory mem;
   for (int i = 0; i < X1_RAM_BLOCKS; i++) mem.ram_block[i] = x1_ram_block[i];

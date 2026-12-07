@@ -32,6 +32,7 @@
 #define EMU_SWITCH 0
 #endif
 #include <fabgl.h>
+#include "emu_settings.h"
 #include <vector>
 #include <algorithm>
 #include "soc/rtc_wdt.h"
@@ -1047,11 +1048,12 @@ static bool chooseDisk(int d, String &file, int &image, const String &otherFile,
   return true;
 }
 
+static const int MENU_SD = 6;
 #if EMU_SWITCH
-static const int MENU_NEXT = 6, MENU_RUN = 7;
+static const int MENU_NEXT = 7, MENU_RUN = 8;
 static int emuNext = -1;
 #else
-static const int MENU_RUN = 6;
+static const int MENU_RUN = 7;
 #endif
 static char menuShown[MENU_RUN + 3][100];
 static bool menuValid = false;
@@ -1084,6 +1086,7 @@ static void bootMenuDraw(int cursor, const char *msg, int capture = -1) {
         if (i == capture) snprintf(line, sizeof(line), "Joy B%d  : PRESS A KEY...", i - 2);
         else snprintf(line, sizeof(line), "Joy B%d  : %s", i - 2, x1KeyName(joyButtonKey[i - 3]));
         break;
+      case MENU_SD: { char m[48]; emuSdLabel(m, sizeof(m)); snprintf(line, sizeof(line), "SD      : %s", m); break; }
 #if EMU_SWITCH
       case MENU_NEXT: { char m[48]; emuNextLabel(emuNext, "X1TURBO", m, sizeof(m)); snprintf(line, sizeof(line), "Next    : %s", m); break; }
 #endif
@@ -1101,6 +1104,10 @@ static void bootMenuDraw(int cursor, const char *msg, int capture = -1) {
     canvas->drawText(X0, y, line);
   }
   const char *help = capture >= 0 ? "PRESS THE KEY FOR THIS JOYSTICK BUTTON (F6-F12: CANCEL)"
+                  : cursor == MENU_SD ? "LEFT/RIGHT/ENTER: CHANGE   (SAVED IN ESP32, USED AFTER RESET)"
+#if EMU_SWITCH
+                  : cursor == MENU_NEXT ? "LEFT/RIGHT: SELECT   ENTER: DECIDE (WRITTEN TO SD)"
+#endif
                                   : "UP/DOWN: SELECT   ENTER: CHANGE / RUN   (JOYTOKEY: NUMPAD 1-9)";
   const char *texts[2] = { help, msg ? msg : "" };
   for (int k = 0; k < 2; k++) {
@@ -1146,8 +1153,12 @@ static void x1BootMenu() {
         else if (sc == 0x72 && isE0) { pos = (pos + 1) % NITEMS; redraw = true; }
         else if (sc == 0x5A && pos >= 3 && pos <= 5) { capture = pos; redraw = true; }
         else if (sc == 0x5A && pos == 2) { joyToKeyOn = !joyToKeyOn; joyChanged = true; redraw = true; }
+        else if (pos == MENU_SD && (sc == 0x6B || sc == 0x7D)) { emuSdStep(-1); redraw = true; }
+        else if (pos == MENU_SD && (sc == 0x74 || sc == 0x7A || sc == 0x5A)) { emuSdStep(1); redraw = true; }
 #if EMU_SWITCH
-        else if (sc == 0x5A && pos == MENU_NEXT) { emuNext = emuNextCycle(emuNext, "X1TURBO"); redraw = true; }
+        else if (pos == MENU_NEXT && (sc == 0x6B || sc == 0x7D)) { emuNext = emuNextStep(emuNext, -1, "X1TURBO"); redraw = true; }
+        else if (pos == MENU_NEXT && (sc == 0x74 || sc == 0x7A)) { emuNext = emuNextStep(emuNext, 1, "X1TURBO"); redraw = true; }
+        else if (sc == 0x5A && pos == MENU_NEXT) { msg = emuNextCommit(emuNext) ? nullptr : "NEXT.TXT WRITE ERROR"; redraw = true; }
 #endif
         else if (sc == 0x5A) {
           msg = nullptr;
@@ -1449,9 +1460,12 @@ void setup() {
   soundGenerator.setVolume(100);
   soundGenerator.play(true);
 
-  SPI.begin(SD_SCLK, SD_MISO, SD_MOSI, SD_CS);
+  emuSdLoad(SD_SCLK, SD_MISO, SD_MOSI, SD_CS);
+  SPI.begin(emuSd.sclk, emuSd.miso, emuSd.mosi, emuSd.cs);
   bool romOK = false;
-  if (SD.begin(SD_CS, SPI)) {
+  const bool sdOK = SD.begin(emuSd.cs, SPI);
+  if (!sdOK) emuSdFailCanvas(canvas, PS2Controller.keyboard(), 640);
+  if (sdOK) {
 #if EMU_SWITCH
     emuSwitchCheck("X1TURBO");
 #endif

@@ -13,6 +13,10 @@
  *  /X1/FONT.ROM    : ANKフォント (2KB, 8x8x256文字)
  *  /X1/のD88ファイル : ディスクイメージ（サブフォルダにも配置可。起動メニューで選択）
  *
+ * 【2026-12-08】
+ *  ・漢字 VRAM は IRAM に置く(内部 RAM の空きが 4KB を下回って取れていなかった。IRAM は SD の読み書きと取り合わない)。
+ *    IRAM に取れないときだけ、前のとおり内部 RAM に取る
+ *
  * 【2026-12-07】
  *  ・SD: エミュレーションを始めたあとはヒープを使わない(POSIX のファイルと FatFs のフォルダの一覧、固定の長さのパス)。
  *    ディスクの入れ替えができなかったのを直した。セクタを書いたら fsync。Shift+F12 はファイルを閉じて SD を外してから再起動
@@ -55,10 +59,10 @@
 #include "ym2151.h"
 
 // TTGO VGA32
-// #define SD_SCLK 14
-// #define SD_MISO 2
-// #define SD_MOSI 12
-// #define SD_CS   13
+#define SD_SCLK 14
+#define SD_MISO 2
+#define SD_MOSI 12
+#define SD_CS   13
 
 // ORANGE ESPer
 // #define SD_SCLK 14
@@ -67,10 +71,10 @@
 // #define SD_CS   13
 
 // Switch Science FabGL
-#define SD_SCLK 14
-#define SD_MISO 35
-#define SD_MOSI 2
-#define SD_CS   13
+// #define SD_SCLK 14
+// #define SD_MISO 35
+// #define SD_MOSI 2
+// #define SD_CS   13
 
 #define SOUND_RATE 32768
 
@@ -1756,13 +1760,15 @@ void setup() {
 
   {
     const size_t KVRAM_RESERVE = 4096;
-    const uint32_t kvCaps[2] = { MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL, iramCaps };
-    const char *kvName[2] = { "internal RAM", "IRAM" }, *kvramWhere = "none";
-    for (int k = 0; k < 2 && !x1_kvram; k++) {
-      uint32_t *kv = (uint32_t *)heap_caps_malloc(0x800, kvCaps[k]);
+    const char *kvramWhere = "none";
+    uint32_t *kv = (uint32_t *)heap_caps_malloc(0x800, iramCaps);
+    if (kv) kvramWhere = "IRAM";
+    else {
+      kv = (uint32_t *)heap_caps_malloc(0x800, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
       if (kv && heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL) < KVRAM_RESERVE) { heap_caps_free(kv); kv = nullptr; }
-      if (kv) { x1_kvram = kv; kvramWhere = kvName[k]; }
+      if (kv) kvramWhere = "internal RAM";
     }
+    x1_kvram = kv;
     Serial.printf("kanji VRAM: %s | internal RAM free: %u (largest %u)\n", kvramWhere,
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL),
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
